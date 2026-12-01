@@ -3,15 +3,16 @@ package com.example.usagewidget
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -36,7 +37,7 @@ private enum class Preset(val label: String) {
     CYCLE("이번 주기"), PREV_CYCLE("지난 주기"), WEEK("최근 7일"), MONTH("최근 30일"), CUSTOM("직접 선택")
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
@@ -56,6 +57,8 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
     var custom by remember { mutableStateOf<DateRange?>(null) }
     var showPicker by remember { mutableStateOf(false) }
     var tab by remember { mutableIntStateOf(0) }
+    /** 일별 탭에서 누른 날짜 → 그날 앱별/상대별 시트 */
+    var selectedDay by remember { mutableStateOf<LocalDate?>(null) }
     val range = rangeOf(preset, custom)
 
     val result by produceState<DetailResult?>(null, range, kind) {
@@ -76,9 +79,9 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
         }
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            // 기간 선택
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            // 기간 선택: 칩이 화면 밖으로 숨지 않도록 줄바꿈
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Preset.entries.forEach { p ->
@@ -96,8 +99,17 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(range.label(), style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // 기간 글자를 눌러도 달력이 열림
+                    Row(
+                        Modifier.clip(RoundedCornerShape(6.dp)).clickable { showPicker = true },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(range.label(), style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Filled.DateRange, contentDescription = "기간 직접 선택",
+                            Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                    }
                     Text(
                         if (kind == UsageKind.DATA) "모바일 데이터 사용"
                         else if (kind == UsageKind.CALL) "발신 통화" else "보낸 문자",
@@ -108,7 +120,7 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
                 Text(result?.totalText ?: "", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             }
 
-            val tabs = listOf(if (kind == UsageKind.DATA) "앱별" else "상대별", "날짜별")
+            val tabs = listOf(if (kind == UsageKind.DATA) "앱별" else "상대별", "일별")
             TabRow(selectedTabIndex = tab) {
                 tabs.forEachIndexed { i, t -> Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) }) }
             }
@@ -127,7 +139,13 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
                     } else {
                         LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                             items(list) { e ->
-                                EntryRow(e, (e.amount / max).toFloat(), kind, showIcon = tab == 0)
+                                val day = e.date
+                                EntryRow(
+                                    e, (e.amount / max).toFloat(), kind, showIcon = tab == 0,
+                                    onClick = if (tab == 1 && day != null && e.amount > 0) {
+                                        { selectedDay = day }
+                                    } else null
+                                )
                             }
                             item {
                                 Text(
@@ -142,6 +160,10 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    selectedDay?.let { day ->
+        DayBreakdownSheet(kind, day, settings, onDismiss = { selectedDay = null })
     }
 
     if (showPicker) {
@@ -159,15 +181,22 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
 
 private fun footnote(kind: UsageKind, tab: Int): String = when (kind) {
     UsageKind.DATA -> if (tab == 0) "와이파이 사용량은 제외돼요. 휴대폰 기록이 남아 있는 기간까지만 조회돼요."
-    else "하루 단위 합계예요. 와이파이 사용량은 제외돼요."
-    UsageKind.CALL -> "발신 통화만 집계해요. 통화 기록을 지우면 빠져요."
-    UsageKind.SMS -> "보낸 문자만 집계해요. 문자를 지우면 빠져요."
+    else "날짜를 누르면 그날 앱별 사용량을 볼 수 있어요. 와이파이 사용량은 제외돼요."
+    UsageKind.CALL -> if (tab == 0) "발신 통화만 집계해요. 통화 기록을 지우면 빠져요."
+    else "날짜를 누르면 그날 상대별 통화를 볼 수 있어요."
+    UsageKind.SMS -> if (tab == 0) "보낸 문자만 집계해요. 문자를 지우면 빠져요."
+    else "날짜를 누르면 그날 상대별 문자를 볼 수 있어요."
 }
 
 @Composable
-private fun EntryRow(e: DetailEntry, fraction: Float, kind: UsageKind, showIcon: Boolean) {
+private fun EntryRow(
+    e: DetailEntry, fraction: Float, kind: UsageKind, showIcon: Boolean, onClick: (() -> Unit)? = null,
+) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+        Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(start = 20.dp, end = if (onClick != null) 8.dp else 20.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (showIcon) {
@@ -196,6 +225,54 @@ private fun EntryRow(e: DetailEntry, fraction: Float, kind: UsageKind, showIcon:
                         Modifier.fillMaxWidth(fraction.coerceAtLeast(0.01f)).fillMaxHeight()
                             .clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary)
                     )
+                }
+            }
+        }
+        if (onClick != null) {
+            Spacer(Modifier.width(4.dp))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "자세히",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** 일별 목록에서 누른 하루의 앱별(데이터) / 상대별(통화·문자) 사용량 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DayBreakdownSheet(kind: UsageKind, day: LocalDate, settings: PlanSettings, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val result by produceState<DetailResult?>(null, kind, day) {
+        value = withContext(Dispatchers.IO) {
+            DetailRepository.load(context, kind, DateRange(day, day), settings)
+        }
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(day.format(DetailRepository.dayFmt), style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold)
+                    Text(if (kind == UsageKind.DATA) "앱별 사용량" else "상대별 사용량",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(result?.totalText ?: "", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            }
+            HorizontalDivider(Modifier.padding(top = 8.dp))
+            val r = result
+            when {
+                r == null -> Box(Modifier.fillMaxWidth().height(160.dp), Alignment.Center) { CircularProgressIndicator() }
+                r.error != null || r.byTarget.isEmpty() -> Box(Modifier.fillMaxWidth().height(120.dp), Alignment.Center) {
+                    Text(r.error ?: "이 날은 사용 기록이 없어요", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                else -> {
+                    val max = r.byTarget.maxOf { it.amount }.takeIf { it > 0 } ?: 1.0
+                    LazyColumn(Modifier.heightIn(max = 480.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
+                        items(r.byTarget) { e -> EntryRow(e, (e.amount / max).toFloat(), kind, showIcon = true) }
+                    }
                 }
             }
         }

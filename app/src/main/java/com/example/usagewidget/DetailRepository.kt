@@ -38,6 +38,8 @@ data class DetailEntry(
     val amountText: String,
     /** 앱 아이콘을 보여줄 패키지명 (데이터 앱별) */
     val packageName: String? = null,
+    /** 일별 목록의 날짜 (누르면 그날 상세) */
+    val date: LocalDate? = null,
 )
 
 data class DetailResult(
@@ -50,7 +52,7 @@ data class DetailResult(
 
 object DetailRepository {
 
-    private val dayFmt = DateTimeFormatter.ofPattern("M월 d일 (E)", java.util.Locale.KOREAN)
+    val dayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("M월 d일 (E)", java.util.Locale.KOREAN)
 
     fun load(context: Context, kind: UsageKind, range: DateRange, settings: PlanSettings): DetailResult =
         when (kind) {
@@ -93,7 +95,7 @@ object DetailRepository {
         val byDay = range.days().reversed().map { day ->
             val end = minOf(day.plusDays(1).toMillis(), System.currentTimeMillis())
             val bytes = UsageReader.mobileBytes(context, day.toMillis(), end) ?: 0L
-            DetailEntry(day.format(dayFmt), null, bytes.toDouble(), UsageSummary.formatBytes(bytes.toDouble()))
+            DetailEntry(day.format(dayFmt), null, bytes.toDouble(), UsageSummary.formatBytes(bytes.toDouble()), date = day)
         }
 
         val total = byDay.sumOf { it.amount }
@@ -145,7 +147,7 @@ object DetailRepository {
         val byDay = range.days().reversed().map { day ->
             val list = byDayMap[day].orEmpty()
             val sec = list.sumOf { it.seconds }
-            DetailEntry(day.format(dayFmt), if (list.isEmpty()) null else "${list.size}회", sec.toDouble(), UsageSummary.formatDuration(sec))
+            DetailEntry(day.format(dayFmt), if (list.isEmpty()) null else "${list.size}회", sec.toDouble(), UsageSummary.formatDuration(sec), date = day)
         }
 
         val total = records.sumOf { it.seconds }
@@ -174,7 +176,7 @@ object DetailRepository {
         val byDayMap = records.groupBy { it.date.toLocalDate() }
         val byDay = range.days().reversed().map { day ->
             val n = byDayMap[day].orEmpty().size
-            DetailEntry(day.format(dayFmt), null, n.toDouble(), "${n}건")
+            DetailEntry(day.format(dayFmt), null, n.toDouble(), "${n}건", date = day)
         }
         return DetailResult("${records.size}건", byTarget, byDay)
     }
