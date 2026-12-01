@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">내 사용량</string>
+    <string name="widget_name">요금제 잔여량</string>
+    <string name="widget_loading">불러오는 중…</string>
+    <string name="widget_description">데이터·통화·문자 남은 양</string>
+</resources>

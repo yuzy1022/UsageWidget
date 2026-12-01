@@ -1,0 +1,4 @@
+<resources>
+    <!-- 안드로이드 12+: 런처의 기본 위젯 모서리와 동일하게 -->
+    <dimen name="widget_radius">@android:dimen/system_app_widget_background_radius</dimen>
+</resources>
