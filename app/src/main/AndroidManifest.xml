@@ -6,6 +6,12 @@
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <!-- 보낸 문자(SMS/MMS) 개수 집계 -->
     <uses-permission android:name="android.permission.READ_SMS" />
+    <!-- 유심(통신사·국가) 구분, 통화의 유심 판별 -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- 새 유심 감지 알림 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 부팅 후 유심 확인 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 상세 화면에 연락처 이름 표시 (선택) -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <!-- 앱별 데이터 사용량에 앱 이름·아이콘 표시 -->
@@ -32,6 +38,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <receiver
+            android:name=".SimChangeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.ACTION_DEFAULT_DATA_SUBSCRIPTION_CHANGED" />
+                <action android:name="android.telephony.action.CARRIER_CONFIG_CHANGED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".widget.UsageWidgetReceiver"

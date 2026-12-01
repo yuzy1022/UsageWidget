@@ -44,6 +44,10 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.example.usagewidget.MainActivity
 import com.example.usagewidget.PlanSettings
+import com.example.usagewidget.ProfileStore
+import com.example.usagewidget.SimProfile
+import com.example.usagewidget.SimTracker
+import com.example.usagewidget.UsageSnapshot
 import com.example.usagewidget.R
 import com.example.usagewidget.UsageItem
 import com.example.usagewidget.UsageKind
@@ -116,9 +120,26 @@ class UsageWidget : GlanceAppWidget() {
             GlanceAppWidgetManager(context).getGlanceIds(UsageWidget::class.java).forEach { refresh(context, it) }
         }
 
+        /** 지금 끼워진(데이터 쓰는) 유심 기준. 유심이 바뀌었으면 여기서 감지해 새 프로필로 */
         private fun load(context: Context): UsageSummary {
-            val settings = PlanSettings.load(context)
-            return UsageSummary.from(UsageReader.read(context, settings), settings)
+            SimTracker.sync(context)
+            val state = ProfileStore.load(context)
+            val profile = state.active ?: return UsageSummary.from(
+                UsageSnapshot(PlanSettings().period(), null, null, null), SimProfile("none", -1, "유심", null, PlanSettings(), true)
+            )
+            return UsageSummary.from(UsageReader.read(context, state, profile), profile, showProfile = state.profiles.size > 1)
+        }
+
+        /** 맨 아래 작은 글씨: 유심이 여러 개면 이름, 기간제가 끝났으면 "기간 만료" */
+        private fun footer(s: UsageSummary, wide: Boolean): String {
+            val period = if (s.expired) "기간 만료" else s.periodText
+            return when {
+                wide && s.profileName != null -> "${s.profileName} · $period · ${s.updatedText}"
+                wide -> "$period · ${s.updatedText} 갱신"
+                s.profileName != null -> "${s.updatedText} · ${s.profileName}"
+                s.expired -> "${s.updatedText} · 기간 만료"
+                else -> "${s.updatedText} 갱신"
+            }
         }
     }
 
@@ -229,7 +250,12 @@ class UsageWidget : GlanceAppWidget() {
                     Bar(item, barWidth, 6.dp)
                     Spacer(GlanceModifier.width(gap2))
                     Text(
-                        if (wide && item.available) "${item.remaining} / ${item.quota}" else item.remaining,
+                        when {
+                            // 요금제에 없는 항목(여행 유심의 통화 등)은 사용량만 회색으로
+                            item.noQuota -> if (wide) item.remaining else item.used
+                            wide && item.available -> "${item.remaining} / ${item.quota}"
+                            else -> item.remaining
+                        },
                         style = TextStyle(
                             color = valueColor(item),
                             fontSize = valueSize,
@@ -244,7 +270,7 @@ class UsageWidget : GlanceAppWidget() {
             Spacer(GlanceModifier.height(if (short) 0.dp else 2.dp))
             Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (wide) "${s.periodText} · ${s.updatedText} 갱신" else "${s.updatedText} 갱신",
+                    footer(s, wide),
                     style = TextStyle(color = WidgetColors.subText, fontSize = 9.sp),
                     maxLines = 1,
                     modifier = GlanceModifier.defaultWeight()
@@ -288,7 +314,7 @@ class UsageWidget : GlanceAppWidget() {
             Spacer(GlanceModifier.defaultWeight())
             Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (wide) "${s.periodText} · ${s.updatedText} 갱신" else "${s.updatedText} 갱신",
+                    footer(s, wide),
                     style = TextStyle(color = WidgetColors.subText, fontSize = 10.sp),
                     maxLines = 1,
                     modifier = GlanceModifier.defaultWeight()
@@ -317,7 +343,7 @@ class UsageWidget : GlanceAppWidget() {
     }
 
     private fun valueColor(item: UsageItem): ColorProvider = when {
-        !item.available -> WidgetColors.subText
+        !item.available || item.noQuota -> WidgetColors.subText
         item.low -> WidgetColors.warn
         else -> WidgetColors.text
     }

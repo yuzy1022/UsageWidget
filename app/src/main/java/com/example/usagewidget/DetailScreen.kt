@@ -37,17 +37,23 @@ private enum class Preset(val label: String) {
     CYCLE("이번 주기"), PREV_CYCLE("지난 주기"), WEEK("최근 7일"), MONTH("최근 30일"), CUSTOM("직접 선택")
 }
 
+/** 기간제 요금제는 "요금제 기간"으로 부르고 "지난 주기"는 없음 */
+private fun Preset.labelFor(plan: PlanSettings) =
+    if (this == Preset.CYCLE && plan.planType == PlanType.FIXED) "요금제 기간" else label
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
+fun DetailScreen(kind: UsageKind, state: ProfileState, profile: SimProfile, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val today = LocalDate.now()
-    val cycle = remember(settings.billingDay) { BillingCycle.current(settings.billingDay) }
+    val plan = profile.plan
+    val cycle = remember(plan) { plan.period() }
+    val presets = Preset.entries.filter { it != Preset.PREV_CYCLE || plan.planType == PlanType.MONTHLY }
 
     fun rangeOf(p: Preset, custom: DateRange?): DateRange = when (p) {
-        Preset.CYCLE -> DateRange(cycle.start, today)
-        Preset.PREV_CYCLE -> cycle.previous(settings.billingDay).let { DateRange(it.start, it.end.minusDays(1)) }
+        Preset.CYCLE -> DateRange(cycle.start, minOf(today, cycle.end.minusDays(1)).let { if (it < cycle.start) cycle.start else it })
+        Preset.PREV_CYCLE -> (plan.previousPeriod() ?: cycle).let { DateRange(it.start, it.end.minusDays(1)) }
         Preset.WEEK -> DateRange(today.minusDays(6), today)
         Preset.MONTH -> DateRange(today.minusDays(29), today)
         Preset.CUSTOM -> custom ?: DateRange(cycle.start, today)
@@ -63,13 +69,19 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
 
     val result by produceState<DetailResult?>(null, range, kind) {
         value = null
-        value = withContext(Dispatchers.IO) { DetailRepository.load(context, kind, range, settings) }
+        value = withContext(Dispatchers.IO) { DetailRepository.load(context, kind, range, state, profile) }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("${kind.label} 상세") },
+                title = {
+                    Column {
+                        Text("${kind.label} 상세")
+                        Text(profile.label, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "뒤로")
@@ -84,11 +96,11 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Preset.entries.forEach { p ->
+                presets.forEach { p ->
                     FilterChip(
                         selected = preset == p,
                         onClick = { if (p == Preset.CUSTOM) showPicker = true else preset = p },
-                        label = { Text(p.label) }
+                        label = { Text(p.labelFor(plan)) }
                     )
                 }
             }
@@ -163,7 +175,7 @@ fun DetailScreen(kind: UsageKind, settings: PlanSettings, onBack: () -> Unit) {
     }
 
     selectedDay?.let { day ->
-        DayBreakdownSheet(kind, day, settings, onDismiss = { selectedDay = null })
+        DayBreakdownSheet(kind, day, state, profile, onDismiss = { selectedDay = null })
     }
 
     if (showPicker) {
@@ -239,11 +251,13 @@ private fun EntryRow(
 /** 일별 목록에서 누른 하루의 앱별(데이터) / 상대별(통화·문자) 사용량 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DayBreakdownSheet(kind: UsageKind, day: LocalDate, settings: PlanSettings, onDismiss: () -> Unit) {
+private fun DayBreakdownSheet(
+    kind: UsageKind, day: LocalDate, state: ProfileState, profile: SimProfile, onDismiss: () -> Unit,
+) {
     val context = LocalContext.current
     val result by produceState<DetailResult?>(null, kind, day) {
         value = withContext(Dispatchers.IO) {
-            DetailRepository.load(context, kind, DateRange(day, day), settings)
+            DetailRepository.load(context, kind, DateRange(day, day), state, profile)
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss) {

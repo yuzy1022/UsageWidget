@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 디버그 빌드 전용: 에뮬레이터에서 유심 교체를 흉내 내는 테스트 수신기 (릴리즈에는 포함 안 됨) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".DebugSimReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.example.usagewidget.DEBUG_SIM" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

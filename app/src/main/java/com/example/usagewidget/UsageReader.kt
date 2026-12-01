@@ -3,19 +3,25 @@ package com.example.usagewidget
 import android.Manifest
 import android.app.AppOpsManager
 import android.app.usage.NetworkStatsManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.Build
 import android.os.Process
 import android.provider.CallLog
 import android.provider.Telephony
+import android.telecom.PhoneAccountHandle
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import java.time.LocalDate
 import java.time.ZoneId
 
-/** 청구 주기 [start, end) */
+/** 요금제 기간 [start, end) */
 data class BillingCycle(val start: LocalDate, val end: LocalDate) {
     val startMillis: Long get() = start.toMillis()
+    val endMillis: Long get() = end.toMillis()
 
     fun previous(billingDay: Int) = current(billingDay, start.minusDays(1))
 
@@ -35,7 +41,7 @@ data class BillingCycle(val start: LocalDate, val end: LocalDate) {
 
 fun LocalDate.toMillis(): Long = atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
-/** 이번 주기 사용량(보정 반영). 권한이 없으면 null. */
+/** 한 유심의 이번 기간 사용량(보정 반영). 권한이 없으면 null. */
 data class UsageSnapshot(
     val cycle: BillingCycle,
     val dataBytes: Long?,
@@ -44,8 +50,9 @@ data class UsageSnapshot(
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
-data class CallRecord(val number: String, val cachedName: String?, val date: Long, val seconds: Long)
-data class MessageRecord(val address: String, val date: Long, val isMms: Boolean)
+/** @param subId 기록에 남은 유심 번호 (모르면 null) */
+data class CallRecord(val number: String, val cachedName: String?, val date: Long, val seconds: Long, val subId: Int?)
+data class MessageRecord(val address: String, val date: Long, val isMms: Boolean, val subId: Int?)
 
 object UsageReader {
 
@@ -64,29 +71,37 @@ object UsageReader {
     fun hasSms(context: Context) = granted(context, Manifest.permission.READ_SMS)
     fun hasContacts(context: Context) = granted(context, Manifest.permission.READ_CONTACTS)
 
-    fun read(context: Context, settings: PlanSettings): UsageSnapshot {
-        val cycle = BillingCycle.current(settings.billingDay)
+    /** 프로필(유심) 하나의 이번 기간 사용량 */
+    fun read(context: Context, state: ProfileState, profile: SimProfile): UsageSnapshot {
+        val plan = profile.plan
+        val period = plan.period()
         val now = System.currentTimeMillis()
+        // 기간제 요금제가 끝났으면 끝난 시점까지만
+        val end = minOf(now, period.endMillis)
 
-        /** 보정값이 이번 주기 것이면 그 시점부터, 아니면 주기 시작부터 센다 */
-        fun <T : Number> measure(kind: UsageKind, count: (Long, Long) -> T?): Double? {
-            val cal = settings.calibration(kind)?.takeIf { it.cycleStart == cycle.start.toString() }
-            val from = cal?.at ?: cycle.startMillis
-            val measured = count(from, now)?.toDouble() ?: return null
-            return (cal?.value ?: 0.0) + measured
-        }
+        /** 보정값이 있으면 그 시점부터, 없으면 기간 시작부터 */
+        fun from(kind: UsageKind) = plan.activeCalibration(kind)?.at ?: period.startMillis
+        fun base(kind: UsageKind) = plan.activeCalibration(kind)?.value ?: 0.0
+
+        val data = mobileBytesFor(context, state, profile, from(UsageKind.DATA), end)
+        val calls = outgoingCalls(context, from(UsageKind.CALL), end)
+            ?.filter { state.owns(profile, it.subId, it.date) }?.sumOf { it.seconds }
+        val sms = sentMessages(context, from(UsageKind.SMS), end, plan.countMms, withAddress = false)
+            ?.count { state.owns(profile, it.subId, it.date) }
 
         return UsageSnapshot(
-            cycle = cycle,
-            dataBytes = measure(UsageKind.DATA) { a, b -> mobileBytes(context, a, b) }?.toLong(),
-            callSeconds = measure(UsageKind.CALL) { a, b ->
-                outgoingCalls(context, a, b)?.sumOf { it.seconds }
-            }?.toLong(),
-            smsCount = measure(UsageKind.SMS) { a, b ->
-                sentMessages(context, a, b, settings.countMms, withAddress = false)?.size
-            }?.toInt(),
+            cycle = period,
+            dataBytes = data?.let { (base(UsageKind.DATA) + it).toLong() },
+            callSeconds = calls?.let { (base(UsageKind.CALL) + it).toLong() },
+            smsCount = sms?.let { (base(UsageKind.SMS) + it).toInt() },
             updatedAt = now,
         )
+    }
+
+    /** 이 유심이 데이터를 쓰던 구간들의 모바일 데이터 합계 */
+    fun mobileBytesFor(context: Context, state: ProfileState, profile: SimProfile, start: Long, end: Long): Long? {
+        if (!hasUsageAccess(context)) return null
+        return state.intervals(profile.id, start, end).sumOf { (a, b) -> mobileBytes(context, a, b) ?: 0L }
     }
 
     /** 기기 전체 모바일 데이터 송수신 합계 (와이파이 제외) */
@@ -105,22 +120,43 @@ object UsageReader {
     fun outgoingCalls(context: Context, start: Long, end: Long): List<CallRecord>? {
         if (!hasCallLog(context)) return null
         return try {
+            val subCache = HashMap<String, Int?>()
             context.contentResolver.query(
                 CallLog.Calls.CONTENT_URI,
-                arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.DATE, CallLog.Calls.DURATION),
+                arrayOf(
+                    CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.DATE, CallLog.Calls.DURATION,
+                    CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, CallLog.Calls.PHONE_ACCOUNT_ID,
+                ),
                 "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.DATE} < ?",
                 arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), start.toString(), end.toString()),
                 "${CallLog.Calls.DATE} DESC"
             )?.use { c ->
                 buildList {
                     while (c.moveToNext()) {
-                        add(CallRecord(c.getString(0) ?: "", c.getString(1), c.getLong(2), c.getLong(3)))
+                        val comp = c.getString(4)
+                        val accId = c.getString(5)
+                        val sub = subCache.getOrPut("$comp|$accId") { callSubId(context, comp, accId) }
+                        add(CallRecord(c.getString(0) ?: "", c.getString(1), c.getLong(2), c.getLong(3), sub))
                     }
                 }
             } ?: emptyList()
         } catch (e: Exception) {
             null
         }
+    }
+
+    /** 통화 기록의 전화 계정 → 유심 번호. 알 수 없으면 null (그 시각에 쓰던 유심으로 판단) */
+    private fun callSubId(context: Context, component: String?, accountId: String?): Int? {
+        if (accountId.isNullOrBlank()) return null
+        if (Build.VERSION.SDK_INT >= 30 && component != null && SimTracker.hasPhoneState(context)) {
+            try {
+                val handle = PhoneAccountHandle(ComponentName.unflattenFromString(component)!!, accountId)
+                val sub = context.getSystemService(TelephonyManager::class.java).getSubscriptionId(handle)
+                if (sub != SubscriptionManager.INVALID_SUBSCRIPTION_ID) return sub
+            } catch (_: Exception) {
+            }
+        }
+        return accountId.toIntOrNull()
     }
 
     /**
@@ -136,18 +172,20 @@ object UsageReader {
             val list = mutableListOf<MessageRecord>()
             resolver.query(
                 Telephony.Sms.Sent.CONTENT_URI,
-                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE),
+                arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.DATE, Telephony.Sms.SUBSCRIPTION_ID),
                 "${Telephony.Sms.DATE} >= ? AND ${Telephony.Sms.DATE} < ?",
                 arrayOf(start.toString(), end.toString()),
                 null
             )?.use { c ->
-                while (c.moveToNext()) list += MessageRecord(c.getString(0) ?: "", c.getLong(1), false)
+                while (c.moveToNext()) {
+                    list += MessageRecord(c.getString(0) ?: "", c.getLong(1), false, c.getIntOrNull(2))
+                }
             }
             if (countMms) {
                 // MMS의 date 컬럼은 초 단위
                 resolver.query(
                     Telephony.Mms.Sent.CONTENT_URI,
-                    arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE),
+                    arrayOf(Telephony.Mms._ID, Telephony.Mms.DATE, Telephony.Mms.SUBSCRIPTION_ID),
                     "${Telephony.Mms.DATE} >= ? AND ${Telephony.Mms.DATE} < ?",
                     arrayOf((start / 1000).toString(), (end / 1000).toString()),
                     null
@@ -155,7 +193,7 @@ object UsageReader {
                     while (c.moveToNext()) {
                         val id = c.getLong(0)
                         val address = if (withAddress) mmsRecipient(context, id) else ""
-                        list += MessageRecord(address, c.getLong(1) * 1000, true)
+                        list += MessageRecord(address, c.getLong(1) * 1000, true, c.getIntOrNull(2))
                     }
                 }
             }
@@ -164,6 +202,8 @@ object UsageReader {
             null
         }
     }
+
+    private fun android.database.Cursor.getIntOrNull(i: Int): Int? = if (isNull(i)) null else getInt(i)
 
     private fun mmsRecipient(context: Context, id: Long): String {
         val pduTo = 151 // PduHeaders.TO

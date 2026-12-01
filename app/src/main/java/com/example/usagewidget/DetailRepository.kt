@@ -54,32 +54,35 @@ object DetailRepository {
 
     val dayFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("M월 d일 (E)", java.util.Locale.KOREAN)
 
-    fun load(context: Context, kind: UsageKind, range: DateRange, settings: PlanSettings): DetailResult =
+    /** 유심(프로필) 하나의 상세 사용량 */
+    fun load(context: Context, kind: UsageKind, range: DateRange, state: ProfileState, profile: SimProfile): DetailResult =
         when (kind) {
-            UsageKind.DATA -> data(context, range)
-            UsageKind.CALL -> calls(context, range)
-            UsageKind.SMS -> messages(context, range, settings.countMms)
+            UsageKind.DATA -> data(context, range, state, profile)
+            UsageKind.CALL -> calls(context, range, state, profile)
+            UsageKind.SMS -> messages(context, range, profile.plan.countMms, state, profile)
         }
 
     // ───────── 데이터 ─────────
 
-    private fun data(context: Context, range: DateRange): DetailResult {
+    private fun data(context: Context, range: DateRange, state: ProfileState, profile: SimProfile): DetailResult {
         if (!UsageReader.hasUsageAccess(context)) {
             return DetailResult("-", emptyList(), emptyList(), "사용 정보 접근 권한이 필요해요")
         }
         val nsm = context.getSystemService(NetworkStatsManager::class.java)
 
-        // 앱별
+        // 앱별: 이 유심이 데이터를 쓰던 구간만 합산
         val perUid = HashMap<Int, Long>()
-        try {
-            val stats = nsm.querySummary(ConnectivityManager.TYPE_MOBILE, null, range.startMillis, range.endMillis)
-            val b = NetworkStats.Bucket()
-            while (stats.hasNextBucket()) {
-                stats.getNextBucket(b)
-                perUid.merge(b.uid, b.rxBytes + b.txBytes, Long::plus)
+        for ((a, b) in state.intervals(profile.id, range.startMillis, range.endMillis)) {
+            try {
+                val stats = nsm.querySummary(ConnectivityManager.TYPE_MOBILE, null, a, b)
+                val bucket = NetworkStats.Bucket()
+                while (stats.hasNextBucket()) {
+                    stats.getNextBucket(bucket)
+                    perUid.merge(bucket.uid, bucket.rxBytes + bucket.txBytes, Long::plus)
+                }
+                stats.close()
+            } catch (_: Exception) {
             }
-            stats.close()
-        } catch (_: Exception) {
         }
         // 이름이 같은 항목(여러 시스템 uid 등)은 합침
         val byApp = perUid.filterValues { it > 0 }
@@ -94,7 +97,7 @@ object DetailRepository {
         // 날짜별
         val byDay = range.days().reversed().map { day ->
             val end = minOf(day.plusDays(1).toMillis(), System.currentTimeMillis())
-            val bytes = UsageReader.mobileBytes(context, day.toMillis(), end) ?: 0L
+            val bytes = UsageReader.mobileBytesFor(context, state, profile, day.toMillis(), end) ?: 0L
             DetailEntry(day.format(dayFmt), null, bytes.toDouble(), UsageSummary.formatBytes(bytes.toDouble()), date = day)
         }
 
@@ -127,8 +130,9 @@ object DetailRepository {
 
     // ───────── 통화 ─────────
 
-    private fun calls(context: Context, range: DateRange): DetailResult {
+    private fun calls(context: Context, range: DateRange, state: ProfileState, profile: SimProfile): DetailResult {
         val records = UsageReader.outgoingCalls(context, range.startMillis, range.endMillis)
+            ?.filter { state.owns(profile, it.subId, it.date) }
             ?: return DetailResult("-", emptyList(), emptyList(), "통화 기록 권한이 필요해요")
         val names = ContactNames(context)
 
@@ -156,8 +160,11 @@ object DetailRepository {
 
     // ───────── 문자 ─────────
 
-    private fun messages(context: Context, range: DateRange, countMms: Boolean): DetailResult {
+    private fun messages(
+        context: Context, range: DateRange, countMms: Boolean, state: ProfileState, profile: SimProfile,
+    ): DetailResult {
         val records = UsageReader.sentMessages(context, range.startMillis, range.endMillis, countMms, withAddress = true)
+            ?.filter { state.owns(profile, it.subId, it.date) }
             ?: return DetailResult("-", emptyList(), emptyList(), "문자 권한이 필요해요")
         val names = ContactNames(context)
 

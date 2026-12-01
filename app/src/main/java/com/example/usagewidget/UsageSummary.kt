@@ -19,10 +19,12 @@ data class UsageItem(
     /** 남은 비율 0.0 ~ 1.0 */
     val remainingFraction: Float,
     val over: Boolean,
+    /** 할당량 0 = 요금제에 포함 안 됨 → 남은 양 대신 사용량만 표시 */
+    val noQuota: Boolean = false,
 ) {
     val label: String get() = kind.label
     /** 10% 미만 남으면 경고 색 */
-    val low: Boolean get() = over || remainingFraction < 0.1f
+    val low: Boolean get() = !noQuota && (over || remainingFraction < 0.1f)
 }
 
 data class UsageSummary(
@@ -31,6 +33,10 @@ data class UsageSummary(
     val sms: UsageItem,
     val periodText: String,
     val updatedText: String,
+    /** 유심 이름 (유심이 2개 이상 등록됐을 때만 위젯에 표시) */
+    val profileName: String? = null,
+    /** 기간제 요금제가 끝났음 */
+    val expired: Boolean = false,
 ) {
     val items: List<UsageItem> get() = listOf(data, call, sms)
 
@@ -38,7 +44,8 @@ data class UsageSummary(
         const val GB = 1024.0 * 1024.0 * 1024.0
         const val MB = 1024.0 * 1024.0
 
-        fun from(s: UsageSnapshot, p: PlanSettings): UsageSummary {
+        fun from(s: UsageSnapshot, profile: SimProfile, showProfile: Boolean = false): UsageSummary {
+            val p = profile.plan
             val dateFmt = DateTimeFormatter.ofPattern("M/d")
             val updated = Instant.ofEpochMilli(s.updatedAt).atZone(ZoneId.systemDefault())
             return UsageSummary(
@@ -47,12 +54,17 @@ data class UsageSummary(
                 sms = item(UsageKind.SMS, s.smsCount?.toDouble(), p.smsQuota.toDouble()) { "${it.toLong()}건" },
                 periodText = "${s.cycle.start.format(dateFmt)}~${s.cycle.end.minusDays(1).format(dateFmt)}",
                 updatedText = updated.format(DateTimeFormatter.ofPattern("M/d\u2002HH:mm") /* 날짜·시간 사이 넓은 공백(en space) */),
+                profileName = if (showProfile) profile.name else null,
+                expired = p.isExpired(),
             )
         }
 
         private fun item(kind: UsageKind, used: Double?, quota: Double, fmt: (Double) -> String): UsageItem {
             if (used == null) return UsageItem(kind, false, "권한 필요", "-", fmt(quota), 0f, false)
             val u = used.coerceAtLeast(0.0)
+            if (quota <= 0) {
+                return UsageItem(kind, true, "${fmt(u)} 사용", fmt(u), "제공 없음", 0f, false, noQuota = true)
+            }
             val remaining = quota - u
             return UsageItem(
                 kind = kind,
@@ -68,7 +80,7 @@ data class UsageSummary(
         fun formatBytes(bytes: Double): String = when {
             bytes >= 100 * GB -> "${(bytes / GB).toLong()}GB"
             bytes >= GB -> {
-                val v = (bytes / GB * 10).toLong() / 10.0 // 내림 (남은 양을 부풀리지 않도록)
+                val v = Math.round(bytes / GB * 10) / 10.0 // 소수점 한 자리 반올림
                 if (v % 1.0 == 0.0) "${v.toLong()}GB" else "${v}GB"
             }
             bytes >= MB -> "${(bytes / MB).toLong()}MB"
